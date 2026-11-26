@@ -4,6 +4,8 @@
 ;
 ;  KEYS
 ;     1 / 2   select charge 1 or charge 2 (selected one blinks)
+;     0       deselect (nothing blinks). The next move / charge change
+;             silently re-selects the last selected charge.
 ;     Q / A   move selected charge up / down
 ;     O / P   move selected charge left / right
 ;     W / S   charge  +1 / -1   (range -25 .. +25, holding repeats)
@@ -17,8 +19,26 @@
 ;   - If the charges have opposite signs only the stronger one emits lines
 ;     (they are the same lines that end on the weaker one). Equal charges
 ;     of equal sign both emit lines.
-;   - Any relevant key press aborts the drawing at once and redraws, so
-;     dragging a charge around is responsive.
+;   - While a key is held only the moving charge is erased/redrawn (the old
+;     field lines are wiped once, at the first key press). The field lines
+;     are drawn only after all keys are released; a key press aborts them.
+;   - Line order: first the straight line joining the two charges, then the
+;     others alternately on both sides of it (+d, -d, +2d, -2d ...), so the
+;     picture is symmetric about the axis.
+;   - Charges of equal sign repel, so no line is drawn towards the other
+;     charge: with an even line count the lines sit at +-d/2, +-3d/2 ...
+;     around the joining axis, with an odd count the first line points
+;     straight away from the other charge. Still symmetric about the axis.
+;   - Opposite signs: lines of the stronger charge that leave the screen
+;     would, in the infinite plane, come back to the weaker charge. Their
+;     arrival angles are predicted exactly from the flux function
+;       cos(phi) = -1 + |qB|/|qW| * (1 - cos(theta))
+;     (no tracing needed; no arrival if the right side exceeds 1) and the
+;     weaker charge draws a line in each predicted direction. A single such
+;     line is never drawn.
+;   - Changing the selection only rewrites attribute cells (and the '>'
+;     marker in the status text); no pixel is redrawn and drawing of the
+;     field lines is not interrupted.
 ; ===========================================================================
 
         ORG 0x8000
@@ -40,26 +60,24 @@ START:
         OUT (0xFE),A            ; black border
         CALL INITSQ
         EI
-MAINLOOP:
-        LD SP,0xFF00
-        CALL REDRAW
-IDLE:   HALT
-        CALL KEYPROC
-        JR NC,IDLE
-        JR MAINLOOP
-
-ABORTED:                        ; jumped to from deep inside the drawing
-        LD SP,0xFF00
-        CALL KEYPROC
-        JR MAINLOOP
-
-; ---------------------------------------------------------------------------
-REDRAW:
         CALL CLS
         CALL DRAWCHARGES
         CALL DRAWTEXT
-        CALL DRAWLINES
-        RET
+MAIN:
+        LD SP,0xFF00
+        CALL KEYPROC
+        JR NC,MAIN1
+        HALT                    ; key active: just pace the loop
+        JR MAIN
+MAIN1:  LD A,(DONE)
+        OR A
+        JR NZ,MIDLE
+        CALL DRAWLINES          ; keys released: draw the field lines
+MIDLE:  HALT
+        JR MAIN
+
+ABORTED:                        ; jumped to from deep inside the drawing
+        JP MAIN
 
 CLS:
         LD HL,0x4000
@@ -76,7 +94,8 @@ CLS:
 
 ; ---------------------------------------------------------------------------
 ;  KEYBOARD
-;  KEYSCAN -> A = bit mask of relevant keys held, Z flag set if none
+;  KEYSCAN -> A = bit mask of relevant keys held, B bit0 = key '0',
+;             Z flag set if no relevant key is held
 ;    bit0 '1'  bit1 '2'  bit2 Q(up)  bit3 A(down)  bit4 O(left)
 ;    bit5 P(right)  bit6 W(q+)  bit7 S(q-)
 ; ---------------------------------------------------------------------------
@@ -116,8 +135,13 @@ KS4:    LD A,0xDF
 KS5:    BIT 0,B                 ; P
         JR Z,KS6
         SET 5,C
-KS6:    LD A,C
-        OR A
+KS6:    LD A,0xEF               ; row 0 9 8 7 6
+        IN A,(0xFE)
+        CPL
+        AND 1
+        LD B,A                  ; B bit0 = key '0'
+        OR C                    ; Z flag = no relevant key at all
+        LD A,C
         RET
 
 ; KEYPROC: apply keys to the state. Carry set if a key was handled.
@@ -125,13 +149,16 @@ KEYPROC:
         CALL KEYSCAN
         RET Z                   ; (carry is clear here)
         LD C,A
-        BIT 0,C
-        JR Z,KP1
+        CALL SELKEYS            ; 1 / 2 / 0 : attributes only
+        LD A,C
+        AND 0xFC
+        RET Z                   ; only selection keys: nothing else to do
         XOR A
-        LD (SEL),A
-KP1:    BIT 1,C
-        JR Z,KP2
-        LD A,1
+        LD (DONE),A
+        LD A,(SEL)
+        CP 0xFF
+        JR NZ,KP2
+        LD A,(LASTSEL)          ; nothing selected: silently use the last one
         LD (SEL),A
 KP2:    LD A,(SEL)
         LD E,A
@@ -141,7 +168,19 @@ KP2:    LD A,(SEL)
         LD D,0
         LD HL,CHARGES
         ADD HL,DE               ; HL -> x of selected charge
-        LD D,0                  ; D = "delay needed" flag
+        LD A,(LINESON)
+        OR A
+        JR Z,KPE
+        XOR A                   ; field lines are on screen: wipe everything once
+        LD (LINESON),A
+        PUSH HL
+        PUSH BC
+        CALL CLS
+        POP BC
+        POP HL
+        JR KPM
+KPE:    CALL ERASESEL           ; otherwise erase only the selected charge
+KPM:    LD D,0                  ; D = "delay needed" flag
         BIT 4,C                 ; O  left
         JR Z,KP3
         LD A,(HL)
@@ -186,7 +225,11 @@ KP7:    BIT 7,C                 ; S  q-1
         CP 0xE7                 ; -25
         JR Z,KP8
         DEC (HL)
-KP8:    LD A,D
+KP8:    PUSH DE
+        CALL DRAWCHARGES
+        CALL DRAWTEXT
+        POP DE
+        LD A,D
         OR A
         JR Z,KP9
         LD B,6                  ; key repeat delay for charge changes
@@ -195,13 +238,68 @@ KPD:    HALT
 KP9:    SCF
         RET
 
+; SELKEYS: C = key mask, B bit0 = key '0'.  Handles the selection keys.
+;   If the selection changed only attributes + status text are rewritten.
+;   Clobbers everything except BC.
+SELKEYS:
+        PUSH BC
+        LD A,(SEL)
+        LD D,A                  ; old selection
+        BIT 0,C                 ; key 1
+        JR Z,SK1
+        XOR A
+        LD (SEL),A
+        LD (LASTSEL),A
+SK1:    BIT 1,C                 ; key 2
+        JR Z,SK2
+        LD A,1
+        LD (SEL),A
+        LD (LASTSEL),A
+SK2:    BIT 0,B                 ; key 0 : deselect
+        JR Z,SK3
+        LD A,0xFF
+        LD (SEL),A
+SK3:    LD A,(SEL)
+        CP D
+        JR Z,SK4                ; unchanged
+        LD A,1
+        LD (ATONLY),A           ; redraw charges, attributes only
+        CALL DRAWCHARGES
+        XOR A
+        LD (ATONLY),A
+        CALL DRAWTEXT
+SK4:    POP BC
+        RET
+
+; ERASESEL: HL -> selected charge. Wipes its 7x7 box and attribute cells.
+ERASESEL:
+        PUSH HL
+        PUSH BC
+        LD A,(HL)
+        LD (SPX),A
+        INC HL
+        LD A,(HL)
+        LD (SPY),A
+        LD A,1
+        LD (PMODE),A            ; PLOT now clears pixels
+        LD HL,SPRFULL
+        CALL DRAWSPR
+        XOR A
+        LD (PMODE),A
+        LD A,0x47
+        LD (SPCOL),A
+        CALL SETATTR
+        POP BC
+        POP HL
+        RET
+
 ; ---------------------------------------------------------------------------
 ;  DRAWING THE CHARGES (7x7 sprites + coloured attribute cells)
 ; ---------------------------------------------------------------------------
 DRAWCHARGES:
         LD HL,CHARGES
         XOR A
-        LD (CHIDX),A
+        LD (DCIDX),A
 DC1:    LD A,(HL)
         LD (SPX),A
         INC HL
@@ -224,18 +322,20 @@ DCZ:    LD HL,SPRZERO
         LD C,0x44               ; green
 DC2:    LD A,(SEL)
         LD B,A
-        LD A,(CHIDX)
+        LD A,(DCIDX)
         CP B
         JR NZ,DC3
         SET 7,C                 ; selected charge blinks
 DC3:    LD A,C
         LD (SPCOL),A
-        CALL DRAWSPR
+        LD A,(ATONLY)
+        OR A
+        CALL Z,DRAWSPR
         CALL SETATTR
         LD HL,(DCNEXT)
-        LD A,(CHIDX)
+        LD A,(DCIDX)
         INC A
-        LD (CHIDX),A
+        LD (DCIDX),A
         CP 2
         JR NZ,DC1
         RET
@@ -370,7 +470,16 @@ PLOT:
         SUB E
         LD D,A
         LD A,(DE)
+        LD E,A
+        LD A,(PMODE)
+        OR A
+        LD A,E
+        JR NZ,PL1
         OR (HL)
+        LD (HL),A
+        RET
+PL1:    CPL                     ; PMODE<>0 : clear the pixel
+        AND (HL)
         LD (HL),A
         RET
 
@@ -383,6 +492,8 @@ DRAWTEXT:
         LD BC,32
         LDIR
         LD A,(SEL)
+        CP 0xFF
+        JR Z,DT2                ; nothing selected: no marker
         OR A
         LD A,62                 ; '>'
         JR NZ,DT1
@@ -511,6 +622,8 @@ SE_ONLY0:
         RET
 
 DRAWLINES:
+        LD A,1
+        LD (LINESON),A
         CALL SETEMIT
         XOR A
         LD (CHIDX),A
@@ -522,11 +635,64 @@ DL1:    LD A,(CHIDX)
         LD A,(HL)
         OR A
         JP Z,DLSKIP
+        XOR A
+        CALL PREPCH             ; main lines of charge CHIDX
+DL3:    CALL NEXTANG
+        CALL LINEFROM
+        LD A,(ENDKIND)
+        CP 1
+        CALL Z,NOTEEXIT         ; line left the screen: predict where it
+                                ; would come back to the weaker charge
+        LD HL,NLINES
+        DEC (HL)
+        JR NZ,DL3
+        LD A,(EMITF)            ; opposite signs: the weaker charge may have
+        LD B,A                  ; an empty region behind it -> add lines
+        LD A,(EMITF+1)
+        AND B
+        JR NZ,DLSKIP            ; (both emit = same sign: nothing to add)
         LD A,(CHIDX)
+        XOR 1
+        CALL QOF
+        OR A
+        JR Z,DLSKIP             ; other charge is zero
+        LD A,(EXTCNT)
+        CP 2                    ; a single extra line is never drawn
+        CALL NC,EXTRAS
+DLSKIP: LD A,(CHIDX)
+        INC A
+        LD (CHIDX),A
+        CP 2
+        JP NZ,DL1
+        LD A,1
+        LD (DONE),A
+        RET
+
+; QOF: A = charge index -> A = its q
+QOF:    LD E,A
+        ADD A,A
+        ADD A,E
+        ADD A,2
+        LD E,A
+        LD D,0
+        LD HL,CHARGES
+        ADD HL,DE
+        LD A,(HL)
+        RET
+
+; PREPCH: prepare drawing of lines of charge CHIDX.  A = 0: its own lines,
+;         A = 1: extra lines (start pointing away from the other charge)
+PREPCH:
+        LD (XFLAG),A
+        OR A
+        JR NZ,PC0
+        LD (EXTCNT),A           ; (A = 0)
+PC0:    LD A,(CHIDX)
         LD E,A
         ADD A,A
         ADD A,E
         LD E,A
+        LD D,0
         LD HL,CHARGES
         ADD HL,DE
         LD A,(HL)
@@ -538,10 +704,11 @@ DL1:    LD A,(CHIDX)
         LD A,(HL)               ; q
         LD B,0
         OR A
-        JP P,DL2
+        JP P,PC1
         NEG
         LD B,0x80
-DL2:    LD C,A                  ; C = |q| = number of lines
+PC1:    LD C,A                  ; C = |q| = number of lines
+        LD (NBQ),A
         LD A,B
         LD (DIRNEG),A
         LD A,C
@@ -556,10 +723,79 @@ DL2:    LD C,A                  ; C = |q| = number of lines
         INC HL
         LD D,(HL)
         LD (STEP16),DE
-        LD HL,0
-        LD (ANG),HL
-DL3:    ; ---- start point = charge + 5px * (cos a, sin a)
-        LD A,(ANG+1)
+        CALL AXISANG            ; A = direction of the line joining the charges
+        LD (AXIS8),A
+        LD H,A
+        LD L,0                  ; HL = axis angle (8.8)
+        LD A,(XFLAG)
+        OR A
+        JR NZ,PCA               ; extra lines: plain symmetric lattice, axis first
+PC2:    LD A,(EMITF)
+        LD B,A
+        LD A,(EMITF+1)
+        AND B
+        JR Z,PCA                ; only one emitter / opposite signs: axis line first
+        ; --- same signs: field lines repel, so never draw a line towards the
+        ;     other charge.  Keep the pattern symmetric about the axis:
+        LD A,(NLINES)
+        BIT 0,A
+        JR Z,PCE
+        LD A,H                  ; odd count: first line points straight AWAY
+        ADD A,128               ; from the other charge, others around it
+        LD H,A
+        JR PCA
+PCE:    LD DE,(STEP16)          ; even count: lines at +-d/2, +-3d/2 ...
+        SRL D                   ; (none on the axis in either direction)
+        RR E
+        ADD HL,DE
+        LD (ANGP),HL
+        LD (ANGN),HL
+        XOR A
+        LD (TOG),A              ; second line goes to the other side
+        JR PCB
+PCA:    LD (ANGP),HL
+        LD (ANGN),HL
+        LD A,1
+        LD (TOG),A
+PCB:    XOR A
+        LD (JCNT),A
+        RET
+
+; NEXTANG: next line angle: axis, +d, -d, +2d, -2d ...  -> ANGI
+NEXTANG:
+        LD A,(JCNT)
+        OR A
+        JR NZ,NA1
+        LD HL,(ANGP)
+        JR NA4
+NA1:    LD A,(TOG)
+        OR A
+        JR Z,NA2
+        LD HL,(ANGP)
+        LD DE,(STEP16)
+        ADD HL,DE
+        LD (ANGP),HL
+        XOR A
+        LD (TOG),A
+        JR NA4
+NA2:    LD HL,(ANGN)
+        LD DE,(STEP16)
+        OR A
+        SBC HL,DE
+        LD (ANGN),HL
+        LD A,1
+        LD (TOG),A
+NA4:    LD DE,0x80              ; round to nearest index (keeps symmetry)
+        ADD HL,DE
+        LD A,H
+        LD (ANGI),A
+        LD HL,JCNT
+        INC (HL)
+        RET
+
+; LINEFROM: trace one line from charge (CX,CY) at angle ANGI
+LINEFROM:
+        LD A,(ANGI)             ; start point = charge + 5px * (cos a, sin a)
         LD E,A
         LD D,0
         LD HL,SINTAB+64
@@ -572,7 +808,7 @@ DL3:    ; ---- start point = charge + 5px * (cos a, sin a)
         EX DE,HL
         ADD HL,DE
         LD (PX),HL
-        LD A,(ANG+1)
+        LD A,(ANGI)
         LD E,A
         LD D,0
         LD HL,SINTAB
@@ -587,20 +823,319 @@ DL3:    ; ---- start point = charge + 5px * (cos a, sin a)
         LD (PY),HL
         LD HL,MAXSTEPS
         LD (STEPS),HL
-        CALL TRACELINE
-        LD HL,(ANG)
-        LD DE,(STEP16)
+        JP TRACELINE
+
+; NOTEEXIT: a line of the stronger charge just left the screen.  In the
+;   infinite plane it would come back and end on the weaker charge W.  The
+;   field lines of two point charges are level curves of the flux function
+;       psi = qB*cos(aB) + qW*cos(aW)       (a = angle from the axis B->W)
+;   A line leaving B at angle theta from the axis therefore arrives at W at
+;   the angle phi (seen from W, measured from the axis B->W) given by
+;       cos(phi) = -1 + (|qB|/|qW|) * (1 - cos(theta))
+;   If the right hand side is > 1 the line escapes to infinity and never
+;   comes back.  Otherwise the absolute direction (on the same side of the
+;   axis as theta) is stored in EXTLIST; EXTRAS later draws a line from W
+;   in that direction, i.e. the missing continuation of the lost line.
+NOTEEXIT:
+        LD A,(EMITF)
+        LD B,A
+        LD A,(EMITF+1)
+        AND B
+        RET NZ                  ; same signs: nothing to predict
+        LD A,(CHIDX)
+        XOR 1
+        CALL QOF
+        OR A
+        RET Z                   ; other charge is zero
+        JP P,NE1
+        NEG
+NE1:    LD (NWQ),A              ; |qW|
+        LD A,(AXIS8)
+        LD C,A
+        LD A,(ANGI)
+        SUB C
+        LD (NEOFF),A            ; signed offset of this line from the axis
+        JP P,NE2
+        NEG
+NE2:    LD L,A                  ; A = theta (0..128)
+        LD H,0
+        ADD HL,HL
+        LD DE,COS16
         ADD HL,DE
-        LD (ANG),HL
-        LD HL,NLINES
-        DEC (HL)
-        JR NZ,DL3
-DLSKIP: LD A,(CHIDX)
+        LD E,(HL)
+        INC HL
+        LD D,(HL)               ; DE = 32767*cos(theta)  (signed 16 bit)
+        LD HL,32767
+        OR A
+        SBC HL,DE
+        EX DE,HL                ; DE = u = 32767*(1-cos(theta))   0..65534
+        LD A,(NBQ)              ; C:HL = |qB| * u   (24 bit)
+        LD B,8
+        LD HL,0
+        LD C,0
+NM1:    ADD HL,HL
+        RL C
+        RLCA
+        JR NC,NM2
+        ADD HL,DE
+        JR NC,NM2
+        INC C
+NM2:    DJNZ NM1
+        LD A,(NWQ)              ; C:HL = C:HL / |qW|   (24 bit / 8 bit)
+        LD E,A
+        LD B,24
+        XOR A
+ND1:    ADD HL,HL
+        RL C
+        RLA
+        CP E
+        JR C,ND2
+        SUB E
+        INC L
+ND2:    DJNZ ND1
+        LD A,C
+        OR A
+        RET NZ                  ; quotient >= 65536: escapes to infinity
+        LD DE,65535
+        OR A
+        SBC HL,DE
+        RET NC                  ; quotient >= 65535 (> 2*32767): escapes
+        ADD HL,DE               ; HL = t = r*32767*(1-cos(theta))  (0..65534)
+        LD DE,32767
+        OR A
+        SBC HL,DE               ; HL = 32767*cos(phi)  (signed)
+        LD A,H
+        XOR 0x80
+        LD B,A
+        LD C,L                  ; BC = target in offset binary
+        XOR A
+        LD (NEAI),A
+        LD HL,COS16
+NE3:    LD E,(HL)               ; find phi = first angle with cos(phi) <= target
+        INC HL
+        LD D,(HL)
+        INC HL
+        LD A,D
+        XOR 0x80
+        LD D,A
+        PUSH HL
+        LD H,B
+        LD L,C
+        OR A
+        SBC HL,DE               ; target - cos
+        POP HL
+        JR NC,NE4A              ; target >= cos(a): found
+        LD A,(NEAI)
         INC A
-        LD (CHIDX),A
-        CP 2
-        JP NZ,DL1
+        LD (NEAI),A
+        CP 128
+        JR C,NE3
+NE4A:   LD A,(NEAI)
+        LD C,A                  ; C = phi (0..128)
+NE4:    LD A,(AXIS8)            ; absolute direction = axis +- phi
+        LD B,A
+        LD A,(NEOFF)
+        OR A
+        LD A,B
+        JP M,NE5
+        ADD A,C
+        JR NE6
+NE5:    SUB C
+NE6:    LD C,A
+        LD A,(EXTCNT)
+        CP 32
+        RET NC
+        LD E,A
+        LD D,0
+        LD HL,EXTLIST
+        ADD HL,DE
+        LD (HL),C
+        LD HL,EXTCNT
+        INC (HL)
         RET
+
+; DIV16: HL = HL / E  (E <> 0)
+DIV16:  XOR A
+        LD B,16
+DV1:    ADD HL,HL
+        RLA
+        CP E
+        JR C,DV2
+        SUB E
+        INC L
+DV2:    DJNZ DV1
+        RET
+
+; EXTRAS: opposite signs.  Draw the predicted continuations (see NOTEEXIT)
+;   from the weaker charge (CHIDX^1), one line per predicted direction.
+EXTRAS:
+        LD A,(CHIDX)
+        XOR 1
+        LD (CHIDX),A            ; now the weaker charge
+        LD A,1
+        CALL PREPCH             ; sets CX,CY,DIRNEG of that charge
+        LD A,(EXTCNT)
+        LD B,A
+        LD HL,EXTLIST
+EXL:    LD A,(HL)
+        LD (ANGI),A
+        PUSH HL
+        PUSH BC
+        CALL LINEFROM
+        POP BC
+        POP HL
+        INC HL
+        DJNZ EXL
+        LD A,(CHIDX)
+        XOR 1
+        LD (CHIDX),A
+        RET
+
+; AXISANG: emitter CHIDX -> A = angle index (0..255, 64 = +90deg) of the
+;   direction from the emitter to the other charge. Brute force: the angle
+;   whose unit vector has the smallest cross product with (dx,dy) and a
+;   positive dot product.
+AXISANG:
+        LD A,(CHIDX)
+        LD E,A
+        ADD A,A
+        ADD A,E
+        LD E,A
+        LD D,0
+        LD HL,CHARGES
+        ADD HL,DE
+        PUSH HL                 ; emitter
+        LD A,(CHIDX)
+        XOR 1
+        LD E,A
+        ADD A,A
+        ADD A,E
+        LD E,A
+        LD D,0
+        LD HL,CHARGES
+        ADD HL,DE               ; other charge
+        POP DE
+        LD A,(DE)
+        LD C,A
+        LD A,(HL)
+        SUB C
+        LD C,A
+        SBC A,A
+        LD B,A                  ; BC = dx (signed 16)
+        INC HL
+        INC DE
+        LD A,(DE)
+        LD E,A
+        LD A,(HL)
+        SUB E
+        LD L,A
+        SBC A,A
+        LD H,A                  ; HL = dy
+        LD D,H
+        LD E,L                  ; DE = dy
+        LD H,B
+        LD L,C                  ; HL = dx
+AX1:    LD A,L                  ; shift both right until both fit in 8 bits
+        RLA
+        SBC A,A
+        CP H
+        JR NZ,AX2
+        LD A,E
+        RLA
+        SBC A,A
+        CP D
+        JR Z,AX3
+AX2:    SRA H
+        RR L
+        SRA D
+        RR E
+        JR AX1
+AX3:    LD A,L
+        LD (AXDX),A
+        LD A,E
+        LD (AXDY),A
+        LD HL,0xFFFF
+        LD (AXBEST),HL
+        XOR A
+        LD (AXBA),A
+        LD (AXA),A
+AX4:    LD A,(AXA)
+        LD E,A
+        LD D,0
+        LD HL,SINTAB
+        ADD HL,DE
+        LD A,(HL)
+        LD (AXS),A
+        LD HL,SINTAB+64
+        ADD HL,DE
+        LD A,(HL)
+        LD (AXC),A
+        LD A,(AXS)              ; cross = dx*sin - dy*cos
+        LD E,A
+        LD A,(AXDX)
+        CALL SMUL2
+        PUSH HL
+        LD A,(AXC)
+        LD E,A
+        LD A,(AXDY)
+        CALL SMUL2
+        POP DE
+        EX DE,HL
+        OR A
+        SBC HL,DE
+        CALL ABSHL
+        LD DE,(AXBEST)
+        PUSH HL
+        OR A
+        SBC HL,DE
+        POP HL
+        JR NC,AX6               ; not better
+        PUSH HL
+        LD A,(AXC)              ; dot = dx*cos + dy*sin
+        LD E,A
+        LD A,(AXDX)
+        CALL SMUL2
+        PUSH HL
+        LD A,(AXS)
+        LD E,A
+        LD A,(AXDY)
+        CALL SMUL2
+        POP DE
+        ADD HL,DE
+        POP DE                  ; DE = |cross|
+        LD A,H
+        OR L
+        JR Z,AX6
+        BIT 7,H
+        JR NZ,AX6               ; dot <= 0: wrong half plane
+        LD (AXBEST),DE
+        LD A,(AXA)
+        LD (AXBA),A
+AX6:    LD HL,AXA
+        INC (HL)
+        JR NZ,AX4
+        LD A,(AXBA)
+        RET
+
+; SMUL2: HL = A * E  (both signed, |values| <= 128)
+SMUL2:  LD B,A
+        XOR E
+        LD (SMSIGN),A
+        LD A,B
+        OR A
+        JP P,SM2
+        NEG
+SM2:    LD H,A
+        LD A,E
+        OR A
+        JP P,SM3
+        NEG
+SM3:    LD E,A
+        CALL MUL8
+        LD A,(SMSIGN)
+        OR A
+        RET P
+        JP NEGHL
 
 ; OFFS10: A signed -> HL = A*10  (sign extended)
 OFFS10:
@@ -618,8 +1153,15 @@ OFFS10:
 
 ; TRACELINE: follow the field from (PX,PY) [8.8 fixed point]
 TRACELINE:
+        XOR A
+        LD (ENDKIND),A          ; 0 = reached a charge / null point
 TL1:    CALL KEYSCAN
-        JP NZ,ABORTED
+        JR Z,TL1A
+        LD C,A
+        AND 0xFC
+        JP NZ,ABORTED           ; move / charge key: stop drawing
+        CALL SELKEYS            ; selection keys do not interrupt the drawing
+TL1A:
         LD A,(PY+1)
         LD B,A
         LD A,(PX+1)
@@ -632,21 +1174,21 @@ TL1:    CALL KEYSCAN
         ADD HL,DE
         BIT 7,D
         JR NZ,TLXN
-        RET C
+        JR C,TLEXIT
         JR TLXK
-TLXN:   RET NC
+TLXN:   JR NC,TLEXIT
 TLXK:   LD (NPX),HL
         LD HL,(PY)
         LD DE,(DYV)
         ADD HL,DE
         BIT 7,D
         JR NZ,TLYN
-        RET C
+        JR C,TLEXIT
         JR TLYK
-TLYN:   RET NC
+TLYN:   JR NC,TLEXIT
 TLYK:   LD A,H
         CP FIELDH
-        RET NC
+        JR NC,TLEXIT
         LD (NPY),HL
         LD A,(PX+1)             ; plot the midpoint of the step as well
         LD B,A
@@ -671,7 +1213,14 @@ TLYK:   LD A,H
         LD A,H
         OR L
         JR NZ,TL1
+        LD A,2
+        LD (ENDKIND),A          ; 2 = ran out of steps
         RET
+
+TLEXIT: LD A,1
+        LD (ENDKIND),A          ; 1 = left the screen
+        RET
+
 
 ; ---------------------------------------------------------------------------
 ;  FIELD: direction of E at (PX,PY) -> step vector (DXV,DYV), 8.8 fixed point
@@ -1043,6 +1592,7 @@ MASKS:  DB 128,64,32,16,8,4,2,1
 SPRPOS: DB 0x38,0x54,0x92,0xFE,0x92,0x54,0x38
 SPRNEG: DB 0x38,0x44,0x82,0xFE,0x82,0x44,0x38
 SPRZERO: DB 0x38,0x44,0x82,0x82,0x82,0x44,0x38
+SPRFULL: DB 0xFE,0xFE,0xFE,0xFE,0xFE,0xFE,0xFE
 
 TEMPLATE:
         DB " Q1="
@@ -1050,8 +1600,8 @@ TEMPLATE:
         DB " Q2="
         DS 12,32
 HELPTXT:
-        DB "1/2:SEL QAOP:MOVE W/S:CHARGE"
-        DS 4,32
+        DB "1/2:SEL 0:NONE QAOP:MOVE W/S:CHG"
+        DS 32-($-HELPTXT),32
 
 STEPTAB:
         DW 0
@@ -1079,6 +1629,137 @@ STEPTAB:
         DW 2849
         DW 2730
         DW 2621
+
+COS16:                          ; 32767*cos(2*pi*i/256), i = 0..128
+        DW 32767
+        DW 32757
+        DW 32728
+        DW 32678
+        DW 32609
+        DW 32521
+        DW 32412
+        DW 32285
+        DW 32137
+        DW 31971
+        DW 31785
+        DW 31580
+        DW 31356
+        DW 31113
+        DW 30852
+        DW 30571
+        DW 30273
+        DW 29956
+        DW 29621
+        DW 29268
+        DW 28898
+        DW 28510
+        DW 28105
+        DW 27683
+        DW 27245
+        DW 26790
+        DW 26319
+        DW 25832
+        DW 25329
+        DW 24811
+        DW 24279
+        DW 23731
+        DW 23170
+        DW 22594
+        DW 22005
+        DW 21403
+        DW 20787
+        DW 20159
+        DW 19519
+        DW 18868
+        DW 18204
+        DW 17530
+        DW 16846
+        DW 16151
+        DW 15446
+        DW 14732
+        DW 14010
+        DW 13279
+        DW 12539
+        DW 11793
+        DW 11039
+        DW 10278
+        DW 9512
+        DW 8739
+        DW 7962
+        DW 7179
+        DW 6393
+        DW 5602
+        DW 4808
+        DW 4011
+        DW 3212
+        DW 2410
+        DW 1608
+        DW 804
+        DW 0
+        DW 64732
+        DW 63928
+        DW 63126
+        DW 62324
+        DW 61525
+        DW 60728
+        DW 59934
+        DW 59143
+        DW 58357
+        DW 57574
+        DW 56797
+        DW 56024
+        DW 55258
+        DW 54497
+        DW 53743
+        DW 52997
+        DW 52257
+        DW 51526
+        DW 50804
+        DW 50090
+        DW 49385
+        DW 48690
+        DW 48006
+        DW 47332
+        DW 46668
+        DW 46017
+        DW 45377
+        DW 44749
+        DW 44133
+        DW 43531
+        DW 42942
+        DW 42366
+        DW 41805
+        DW 41257
+        DW 40725
+        DW 40207
+        DW 39704
+        DW 39217
+        DW 38746
+        DW 38291
+        DW 37853
+        DW 37431
+        DW 37026
+        DW 36638
+        DW 36268
+        DW 35915
+        DW 35580
+        DW 35263
+        DW 34965
+        DW 34684
+        DW 34423
+        DW 34180
+        DW 33956
+        DW 33751
+        DW 33565
+        DW 33399
+        DW 33251
+        DW 33124
+        DW 33015
+        DW 32927
+        DW 32858
+        DW 32808
+        DW 32779
+        DW 32769
 
 SINTAB:                         ; 127*sin(2*pi*i/256), plus 64 wrap bytes
         DB 0,3,6,9,12,16,19,22,25,28,31,34,37,40,43,46
@@ -1121,7 +1802,8 @@ TTAB:                           ; 255*(64/m)^1.5 for m = 64..255
 ; ---------------------------------------------------------------------------
 CHARGES: DB 88,88,20            ; x, y, q   (charge 1)
          DB 168,88,236          ; x, y, q   (charge 2, q = -20)
-SEL:    DB 0
+SEL:    DB 0                    ; 0,1 or 0xFF = none
+LASTSEL: DB 0
 EMITF:  DB 0,0
 PX:     DW 0
 PY:     DW 0
@@ -1132,7 +1814,21 @@ DYV:    DW 0
 EXV:    DW 0
 EYV:    DW 0
 STEPS:  DW 0
-ANG:    DW 0
+ANGP:   DW 0
+ANGN:   DW 0
+ANGI:   DB 0
+TOG:    DB 0
+JCNT:   DB 0
+DONE:   DB 0
+LINESON: DB 0
+PMODE:  DB 0
+AXDX:   DB 0
+AXDY:   DB 0
+AXS:    DB 0
+AXC:    DB 0
+AXA:    DB 0
+AXBA:   DB 0
+AXBEST: DW 0
 STEP16: DW 0
 SGNX:   DB 0
 SGNY:   DB 0
@@ -1141,6 +1837,17 @@ MAGY:   DB 0
 SMSIGN: DB 0
 DIRNEG: DB 0
 CHIDX:  DB 0
+DCIDX:  DB 0
+ENDKIND: DB 0
+XFLAG:  DB 0
+AXIS8:  DB 0
+NBQ:    DB 0
+NWQ:    DB 0
+NEOFF:  DB 0
+NEAI:   DB 0
+EXTCNT: DB 0
+EXTLIST: DS 32
+ATONLY: DB 0
 NLINES: DB 0
 CX:     DB 0
 CY:     DB 0

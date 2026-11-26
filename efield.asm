@@ -34,8 +34,12 @@
 ;     arrival angles are predicted exactly from the flux function
 ;       cos(phi) = -1 + |qB|/|qW| * (1 - cos(theta))
 ;     (no tracing needed; no arrival if the right side exceeds 1) and the
-;     weaker charge draws a line in each predicted direction. A single such
-;     line is never drawn.
+;     weaker charge draws a line in each predicted direction (even if
+;     there is just one). If such a line (traced invisibly first) reaches
+;     the stronger charge, the lost line of the stronger charge would double
+;     it, so that one is erased and only the complete line is kept.
+;   - Every line carries arrow heads (1 to 4 per line) pointing in the
+;     direction of the electric field E (from + towards -).
 ;   - Changing the selection only rewrites attribute cells (and the '>'
 ;     marker in the status text); no pixel is redrawn and drawing of the
 ;     field lines is not interrupted.
@@ -51,6 +55,8 @@ YMIN    EQU 6
 YMAX    EQU 168
 MAXSTEPS EQU 450        ; maximum steps for one field line
 FIELDH  EQU 176         ; field area height (bottom 2 text rows are status)
+ARLEN   EQU 5           ; arrow head barb length (pixels)
+ARDELTA EQU 20          ; barb angle: +-20/256 turn = +-28 degrees
 FONT    EQU 0x3C00      ; ROM font: char c is at FONT + c*8
 
 ; ---------------------------------------------------------------------------
@@ -657,8 +663,8 @@ DL3:    CALL NEXTANG
         OR A
         JR Z,DLSKIP             ; other charge is zero
         LD A,(EXTCNT)
-        CP 2                    ; a single extra line is never drawn
-        CALL NC,EXTRAS
+        OR A
+        CALL NZ,EXTRAS          ; (also when there is just one extra line)
 DLSKIP: LD A,(CHIDX)
         INC A
         LD (CHIDX),A
@@ -825,6 +831,289 @@ LINEFROM:
         LD (STEPS),HL
         JP TRACELINE
 
+; REC: append (PX,PY) to the path buffer
+REC:    LD HL,(NPTS)
+        ADD HL,HL
+        ADD HL,HL
+        LD DE,PATH
+        ADD HL,DE
+        EX DE,HL
+        LD HL,PX                ; PX and PY are consecutive
+        LD BC,4
+        LDIR
+        LD HL,(NPTS)
+        INC HL
+        LD (NPTS),HL
+        RET
+
+; ARROWS: put arrow heads on the line just traced (path in PATH, NPTS points).
+;   k = 1 + NPTS/90 arrows (max 4), at (2j+1)/(2k) of the path.  The arrow
+;   points along the electric field E: along the trace direction if the line
+;   was traced from a positive charge, against it for a negative one.
+ARROWS: LD HL,(NPTS)
+        LD A,H
+        OR A
+        JR NZ,AR0
+        LD A,L
+        CP 12
+        RET C                   ; too short for an arrow
+AR0:    LD E,90
+        CALL DIV16
+        INC L                   ; k = 1 + N/90
+        LD A,L
+        CP 5
+        JR C,AR1
+        LD A,4
+AR1:    LD (ARK),A
+        XOR A
+        LD (ARJ),A
+AR2:    LD A,(ARJ)
+        ADD A,A
+        INC A                   ; 2j+1
+        LD B,A
+        LD DE,(NPTS)
+        LD HL,0
+AR3:    ADD HL,DE
+        DJNZ AR3                ; HL = (2j+1)*N
+        LD A,(ARK)
+        ADD A,A
+        LD E,A
+        CALL DIV16              ; HL = (2j+1)*N / (2k)
+        LD (ARIDX),HL
+        CALL DRAWARROW
+        LD HL,ARJ
+        INC (HL)
+        LD A,(ARK)
+        LD B,A
+        LD A,(ARJ)
+        CP B
+        JR C,AR2
+        RET
+
+; DRAWARROW: arrow head at path point ARIDX
+DRAWARROW:
+        LD HL,(ARIDX)           ; direction from point idx-2 to idx+2
+        DEC HL
+        DEC HL
+        ADD HL,HL
+        ADD HL,HL
+        LD DE,PATH
+        ADD HL,DE
+        PUSH HL
+        LD DE,16
+        ADD HL,DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        INC HL
+        LD C,(HL)
+        INC HL
+        LD B,(HL)               ; DE = X(idx+2)  BC = Y(idx+2)
+        POP HL
+        LD A,E
+        SUB (HL)
+        LD E,A
+        INC HL
+        LD A,D
+        SBC A,(HL)
+        LD D,A
+        INC HL
+        LD A,C
+        SUB (HL)
+        LD C,A
+        INC HL
+        LD A,B
+        SBC A,(HL)
+        LD B,A                  ; DE = dx   BC = dy
+        LD H,D
+        LD L,E
+        LD D,B
+        LD E,C
+        CALL ANGLEOF            ; A = direction of travel
+        LD C,A
+        LD A,(DIRNEG)
+        OR A
+        LD A,C
+        JR Z,DA1
+        ADD A,128               ; traced against E: E points the other way
+DA1:    LD (ARANG),A
+        LD HL,(ARIDX)           ; tip of the arrow = path point idx
+        ADD HL,HL
+        ADD HL,HL
+        LD DE,PATH
+        ADD HL,DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        INC HL
+        LD (TIPX),DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        LD (TIPY),DE
+        LD A,(TIPY+1)
+        LD B,A
+        LD A,(TIPX+1)
+        LD C,A
+        CALL PLOT
+        LD A,(ARANG)
+        ADD A,128+ARDELTA
+        CALL BARB
+        LD A,(ARANG)
+        ADD A,128-ARDELTA
+        ; (falls into BARB)
+
+; BARB: A = direction (angle index); draw ARLEN pixels from the tip
+BARB:   LD C,A
+        ADD A,64
+        LD E,A
+        LD D,0
+        LD HL,SINTAB
+        ADD HL,DE
+        LD A,(HL)               ; cos
+        CALL SEX2
+        LD (BSX),HL
+        LD E,C
+        LD D,0
+        LD HL,SINTAB
+        ADD HL,DE
+        LD A,(HL)               ; sin
+        CALL SEX2
+        LD (BSY),HL
+        LD HL,(TIPX)
+        LD (CURX),HL
+        LD HL,(TIPY)
+        LD (CURY),HL
+        LD B,ARLEN
+BA1:    PUSH BC
+        LD HL,(CURX)
+        LD DE,(BSX)
+        CALL ADDCHK
+        JR C,BA2
+        LD (CURX),HL
+        LD HL,(CURY)
+        LD DE,(BSY)
+        CALL ADDCHK
+        JR C,BA2
+        LD A,H
+        CP FIELDH
+        JR NC,BA2
+        LD (CURY),HL
+        LD A,(CURY+1)
+        LD B,A
+        LD A,(CURX+1)
+        LD C,A
+        CALL PLOT
+        POP BC
+        DJNZ BA1
+        RET
+BA2:    POP BC
+        RET
+
+; SEX2: A signed -> HL = 2*A
+SEX2:   LD L,A
+        ADD A,A
+        SBC A,A
+        LD H,A
+        ADD HL,HL
+        RET
+
+; ADDCHK: HL = HL + DE (DE signed); carry set if HL left 0..65535
+ADDCHK: ADD HL,DE
+        BIT 7,D
+        JR NZ,AC1
+        RET
+AC1:    CCF
+        RET
+
+; ANGLEOF: HL = dx, DE = dy (signed 16) -> A = angle index 0..255 (64 = +90)
+;   Bisection on the sign of  dy*cos(a) - dx*sin(a)  over a half turn.
+ANGLEOF:
+AO1:    LD A,L                  ; scale both to 8 bit
+        RLA
+        SBC A,A
+        CP H
+        JR NZ,AO2
+        LD A,E
+        RLA
+        SBC A,A
+        CP D
+        JR Z,AO3
+AO2:    SRA H
+        RR L
+        SRA D
+        RR E
+        JR AO1
+AO3:    LD A,L
+        CP 0x80
+        JR NZ,AO3A
+        INC A
+AO3A:   LD (AXDX),A
+        LD A,E
+        CP 0x80
+        JR NZ,AO3B
+        INC A
+AO3B:   LD (AXDY),A
+        LD B,0                  ; B = offset
+        OR A
+        JP P,AO4                ; dy >= 0 : upper half plane
+        LD A,(AXDX)
+        NEG
+        LD (AXDX),A
+        LD A,(AXDY)
+        NEG
+        LD (AXDY),A
+        LD B,128                ; lower half: solve for -v, add 180 degrees
+AO4:    LD A,B
+        LD (AXBA),A
+        XOR A
+        LD (AXLO),A
+        LD A,128
+        LD (AXHI),A
+AO5:    LD A,(AXLO)
+        LD B,A
+        LD A,(AXHI)
+        ADD A,B
+        RRA
+        LD (AXMID),A
+        LD E,A
+        LD D,0
+        LD HL,SINTAB+64
+        ADD HL,DE
+        LD E,(HL)               ; cos(mid)
+        LD A,(AXDY)
+        CALL SMUL2              ; dy*cos
+        PUSH HL
+        LD A,(AXMID)
+        LD E,A
+        LD D,0
+        LD HL,SINTAB
+        ADD HL,DE
+        LD E,(HL)               ; sin(mid)
+        LD A,(AXDX)
+        CALL SMUL2              ; dx*sin
+        POP DE
+        EX DE,HL
+        OR A
+        SBC HL,DE               ; f = dy*cos - dx*sin
+        LD A,(AXMID)
+        BIT 7,H
+        JR NZ,AO6
+        LD (AXLO),A             ; mid <= theta
+        JR AO7
+AO6:    LD (AXHI),A             ; mid > theta
+AO7:    LD A,(AXHI)
+        LD B,A
+        LD A,(AXLO)
+        INC A
+        CP B
+        JR NZ,AO5
+        LD A,(AXLO)
+        LD B,A
+        LD A,(AXBA)
+        ADD A,B
+        RET
+
 ; NOTEEXIT: a line of the stronger charge just left the screen.  In the
 ;   infinite plane it would come back and end on the weaker charge W.  The
 ;   field lines of two point charges are level curves of the flux function
@@ -949,7 +1238,11 @@ NE6:    LD C,A
         LD D,0
         LD HL,EXTLIST
         ADD HL,DE
-        LD (HL),C
+        LD (HL),C               ; direction at which it arrives at W
+        LD HL,EXTBLIST
+        ADD HL,DE
+        LD A,(ANGI)
+        LD (HL),A               ; direction at which it left B
         LD HL,EXTCNT
         INC (HL)
         RET
@@ -966,29 +1259,88 @@ DV1:    ADD HL,HL
 DV2:    DJNZ DV1
         RET
 
+; SETCTX: A = charge index -> CX, CY and DIRNEG for tracing lines of it
+SETCTX: LD E,A
+        ADD A,A
+        ADD A,E
+        LD E,A
+        LD D,0
+        LD HL,CHARGES
+        ADD HL,DE
+        LD A,(HL)
+        LD (CX),A
+        INC HL
+        LD A,(HL)
+        LD (CY),A
+        INC HL
+        LD A,(HL)
+        AND 0x80
+        LD (DIRNEG),A
+        RET
+
 ; EXTRAS: opposite signs.  Draw the predicted continuations (see NOTEEXIT)
-;   from the weaker charge (CHIDX^1), one line per predicted direction.
+;   from the weaker charge W, one line per predicted direction (also a single one).
+;   Each line is first traced invisibly.  If it ends on the stronger charge B
+;   the whole field line fits on the screen, so the line of B that "left the
+;   screen" only did so because of tracing errors and would double it: that
+;   line of B is erased (its first part near B is kept, the new line covers
+;   it) and the complete line from W is drawn.  Otherwise both are kept.
 EXTRAS:
         LD A,(CHIDX)
+        LD (BIDX),A             ; stronger charge
         XOR 1
-        LD (CHIDX),A            ; now the weaker charge
-        LD A,1
-        CALL PREPCH             ; sets CX,CY,DIRNEG of that charge
-        LD A,(EXTCNT)
-        LD B,A
+        LD (WIDX),A             ; weaker charge
+        XOR A
+        LD (EXI),A
+EX1:    LD A,(WIDX)
+        CALL SETCTX
+        LD A,(EXI)
+        LD E,A
+        LD D,0
         LD HL,EXTLIST
-EXL:    LD A,(HL)
+        ADD HL,DE
+        LD A,(HL)
         LD (ANGI),A
-        PUSH HL
-        PUSH BC
+        LD A,1
+        LD (DRY),A
+        CALL LINEFROM           ; invisible trial run from W
+        XOR A
+        LD (DRY),A
+        LD A,(ENDKIND)
+        OR A
+        JR NZ,EX2               ; left the screen: keep both lines
+        LD A,(BIDX)             ; reached B: erase the doubled line of B
+        CALL SETCTX
+        LD A,(EXI)
+        LD E,A
+        LD D,0
+        LD HL,EXTBLIST
+        ADD HL,DE
+        LD A,(HL)
+        LD (ANGI),A
+        LD A,16
+        LD (SKIPN),A
+        LD A,1
+        LD (PMODE),A
         CALL LINEFROM
-        POP BC
-        POP HL
-        INC HL
-        DJNZ EXL
-        LD A,(CHIDX)
-        XOR 1
-        LD (CHIDX),A
+        XOR A
+        LD (PMODE),A
+        LD A,(WIDX)
+        CALL SETCTX
+EX2:    LD A,(EXI)
+        LD E,A
+        LD D,0
+        LD HL,EXTLIST
+        ADD HL,DE
+        LD A,(HL)
+        LD (ANGI),A
+        CALL LINEFROM           ; draw the line from W
+        LD A,(EXI)
+        INC A
+        LD (EXI),A
+        LD HL,EXTCNT
+        CP (HL)
+        JR C,EX1
         RET
 
 ; AXISANG: emitter CHIDX -> A = angle index (0..255, 64 = +90deg) of the
@@ -1153,7 +1505,15 @@ OFFS10:
 
 ; TRACELINE: follow the field from (PX,PY) [8.8 fixed point]
 TRACELINE:
-        XOR A
+        LD HL,0
+        LD (NPTS),HL
+        CALL TRACE0
+        LD A,(DRY)
+        OR A
+        RET NZ                  ; (no arrows in an invisible trial run)
+        JP ARROWS
+
+TRACE0: XOR A
         LD (ENDKIND),A          ; 0 = reached a charge / null point
 TL1:    CALL KEYSCAN
         JR Z,TL1A
@@ -1162,11 +1522,12 @@ TL1:    CALL KEYSCAN
         JP NZ,ABORTED           ; move / charge key: stop drawing
         CALL SELKEYS            ; selection keys do not interrupt the drawing
 TL1A:
+        CALL REC                ; remember the path (for the arrow heads)
         LD A,(PY+1)
         LD B,A
         LD A,(PX+1)
         LD C,A
-        CALL PLOT
+        CALL PLOTD
         CALL FIELD
         RET C
         LD HL,(PX)
@@ -1202,7 +1563,7 @@ TLYK:   LD A,H
         ADD A,B
         RRA
         LD B,A
-        CALL PLOT
+        CALL PLOTD
         LD HL,(NPX)
         LD (PX),HL
         LD HL,(NPY)
@@ -1219,6 +1580,23 @@ TLYK:   LD A,H
 
 TLEXIT: LD A,1
         LD (ENDKIND),A          ; 1 = left the screen
+        RET
+
+; PLOTD: PLOT, except
+;   DRY <> 0   : invisible trial run, nothing is plotted
+;   PMODE <> 0 : erasing a line; the first SKIPN plots are skipped so that the
+;                shared start region next to the charge is left alone
+PLOTD:  LD A,(DRY)
+        OR A
+        RET NZ
+        LD A,(PMODE)
+        OR A
+        JP Z,PLOT
+        LD A,(SKIPN)
+        OR A
+        JP Z,PLOT
+        DEC A
+        LD (SKIPN),A
         RET
 
 
@@ -1847,6 +2225,26 @@ NEOFF:  DB 0
 NEAI:   DB 0
 EXTCNT: DB 0
 EXTLIST: DS 32
+EXTBLIST: DS 32
+BIDX:   DB 0
+WIDX:   DB 0
+EXI:    DB 0
+DRY:    DB 0
+NPTS:   DW 0
+ARK:    DB 0
+ARJ:    DB 0
+ARIDX:  DW 0
+ARANG:  DB 0
+TIPX:   DW 0
+TIPY:   DW 0
+CURX:   DW 0
+CURY:   DW 0
+BSX:    DW 0
+BSY:    DW 0
+AXLO:   DB 0
+AXHI:   DB 0
+AXMID:  DB 0
+SKIPN:  DB 0
 ATONLY: DB 0
 NLINES: DB 0
 CX:     DB 0
@@ -1865,6 +2263,7 @@ DCNEXT: DW 0
 BLK0:   DS 8
 BLK1:   DS 8
 TXTBUF: DS 32
+PATH:   DS 4*(MAXSTEPS+2)       ; traced path of the current line
 SQTAB:  DS 258
 
         END START

@@ -1,9 +1,10 @@
 ; ===========================================================================
 ;  ELECTRIC FIELD LINES OF TWO POINT CHARGES  -  ZX Spectrum 48K, Z80 asm
-;  Assembler: pasmo   (pasmo --tapbas efield.asm efield.tap)
+;  Assembler: sjasmplus efield.asm
 ;
 ;  KEYS
 ;     1 / 2   select charge 1 or charge 2 (selected one blinks)
+;     H       help page (also shown at start-up; any key leaves it)
 ;     0       deselect (nothing blinks). The next move / charge change
 ;             silently re-selects the last selected charge.
 ;     Q / A   move selected charge up / down
@@ -11,7 +12,8 @@
 ;     W / S   charge  +1 / -1   (range -25 .. +25, holding repeats)
 ;
 ;  HOW IT WORKS
-;   - The number of field lines leaving a charge equals |q|.
+;   - The stronger charge sends out 25 field lines, the other one n =
+;     round(25*|q|/|q_stronger|) (at least 1), i.e. proportionally fewer.
 ;   - Each line is traced with small steps along the field direction
 ;     E = q1*r1/|r1|^3 + q2*r2/|r2|^3   (direction only is needed, so
 ;     1/r^3 comes from a small table + "floating point" style shifting).
@@ -40,11 +42,14 @@
 ;     it, so that one is erased and only the complete line is kept.
 ;   - Every line carries arrow heads (1 to 4 per line) pointing in the
 ;     direction of the electric field E (from + towards -).
+;   - When all lines are drawn both charges are redrawn through a disc mask,
+;     so line ends never spoil the charge images.
 ;   - Changing the selection only rewrites attribute cells (and the '>'
 ;     marker in the status text); no pixel is redrawn and drawing of the
 ;     field lines is not interrupted.
 ; ===========================================================================
 
+        DEVICE ZXSPECTRUM48
         ORG 0x8000
 
 ; ---- tunable constants ----------------------------------------------------
@@ -66,6 +71,7 @@ START:
         OUT (0xFE),A            ; black border
         CALL INITSQ
         EI
+        CALL HELP               ; help page first, any key continues
         CALL CLS
         CALL DRAWCHARGES
         CALL DRAWTEXT
@@ -101,6 +107,7 @@ CLS:
 ; ---------------------------------------------------------------------------
 ;  KEYBOARD
 ;  KEYSCAN -> A = bit mask of relevant keys held, B bit0 = key '0',
+;             B bit1 = key H (help),
 ;             Z flag set if no relevant key is held
 ;    bit0 '1'  bit1 '2'  bit2 Q(up)  bit3 A(down)  bit4 O(left)
 ;    bit5 P(right)  bit6 W(q+)  bit7 S(q-)
@@ -146,6 +153,13 @@ KS6:    LD A,0xEF               ; row 0 9 8 7 6
         CPL
         AND 1
         LD B,A                  ; B bit0 = key '0'
+        LD A,0xBF               ; row H J K L ENTER
+        IN A,(0xFE)
+        CPL
+        AND 0x10
+        JR Z,KS7
+        SET 1,B                 ; B bit1 = key H
+KS7:    LD A,B
         OR C                    ; Z flag = no relevant key at all
         LD A,C
         RET
@@ -154,7 +168,12 @@ KS6:    LD A,0xEF               ; row 0 9 8 7 6
 KEYPROC:
         CALL KEYSCAN
         RET Z                   ; (carry is clear here)
-        LD C,A
+        BIT 1,B
+        JR Z,KPH
+        CALL SHOWHELP           ; key H: help page, then redraw
+        SCF
+        RET
+KPH:    LD C,A
         CALL SELKEYS            ; 1 / 2 / 0 : attributes only
         LD A,C
         AND 0xFC
@@ -277,6 +296,94 @@ SK3:    LD A,(SEL)
 SK4:    POP BC
         RET
 
+; SHOWHELP: show the help page, then restore the normal screen (the field
+;   lines are wiped, they are redrawn afterwards by the main loop).
+SHOWHELP:
+        CALL HELP
+        CALL CLS
+        CALL DRAWCHARGES
+        CALL DRAWTEXT
+        XOR A
+        LD (LINESON),A
+        LD (DONE),A
+        RET
+
+; HELP: one screen of text (24 rows x 32 columns, ROM font), waits for a key
+HELP:   CALL CLS
+        LD HL,HELPSCR
+        XOR A
+        LD (HROW),A
+HP1:    LD A,(HROW)
+        LD C,A
+        AND 0x18
+        OR 0x40
+        LD D,A                  ; screen address of text row C
+        LD A,C
+        AND 7
+        RRCA
+        RRCA
+        RRCA
+        LD E,A
+        CALL PRINT32            ; (advances HL by 32)
+        LD A,(HROW)
+        INC A
+        LD (HROW),A
+        CP 24
+        JR NZ,HP1
+        LD A,0x46               ; title: bright yellow
+        LD B,0
+        CALL ROWATTR
+        LD A,0x43               ; rule: magenta
+        LD B,1
+        CALL ROWATTR
+        LD B,16                 ; key list: green
+HP2:    PUSH BC
+        LD A,0x44
+        CALL ROWATTR
+        POP BC
+        INC B
+        LD A,B
+        CP 19
+        JR NZ,HP2
+        LD A,0x45               ; author: cyan
+        LD B,22
+        CALL ROWATTR
+HW1:    HALT                    ; wait until all keys are released,
+        CALL ANYKEY
+        JR NZ,HW1
+HW2:    HALT                    ; then for a key press,
+        CALL ANYKEY
+        JR Z,HW2
+HW3:    HALT                    ; and its release
+        CALL ANYKEY
+        JR NZ,HW3
+        RET
+
+; ANYKEY: NZ if any key of the keyboard is pressed
+ANYKEY: XOR A
+        IN A,(0xFE)
+        AND 0x1F
+        CP 0x1F
+        RET
+
+; ROWATTR: fill the attributes of character row B with A
+ROWATTR:
+        LD C,A
+        LD H,0
+        LD L,B
+        ADD HL,HL
+        ADD HL,HL
+        ADD HL,HL
+        ADD HL,HL
+        ADD HL,HL
+        LD DE,0x5800
+        ADD HL,DE
+        LD B,32
+RA1:    LD (HL),C
+        INC HL
+        DJNZ RA1
+        RET
+
 ; ERASESEL: HL -> selected charge. Wipes its 7x7 box and attribute cells.
 ERASESEL:
         PUSH HL
@@ -336,7 +443,7 @@ DC3:    LD A,C
         LD (SPCOL),A
         LD A,(ATONLY)
         OR A
-        CALL Z,DRAWSPR
+        CALL Z,DRAWONE
         CALL SETATTR
         LD HL,(DCNEXT)
         LD A,(DCIDX)
@@ -345,6 +452,23 @@ DC3:    LD A,C
         CP 2
         JR NZ,DC1
         RET
+
+; DRAWONE: draw the sprite HL.  If MASKON <> 0 first clear the whole disc of
+;   the charge, so that line pixels running into the charge are removed
+;   and the sprite is not spoiled by them.
+DRAWONE:
+        LD A,(MASKON)
+        OR A
+        JP Z,DRAWSPR
+        PUSH HL
+        LD A,1
+        LD (PMODE),A
+        LD HL,SPRDISC
+        CALL DRAWSPR
+        XOR A
+        LD (PMODE),A
+        POP HL
+        JP DRAWSPR
 
 ; DRAWSPR: HL -> 7 bytes (bit7 = left column), centre in SPX,SPY
 DRAWSPR:
@@ -670,7 +794,12 @@ DLSKIP: LD A,(CHIDX)
         LD (CHIDX),A
         CP 2
         JP NZ,DL1
-        LD A,1
+        LD A,1                  ; all lines done: redraw both charges through
+        LD (MASKON),A           ; a disc mask, so no line end spoils them
+        CALL DRAWCHARGES
+        XOR A
+        LD (MASKON),A
+        INC A
         LD (DONE),A
         RET
 
@@ -713,11 +842,40 @@ PC0:    LD A,(CHIDX)
         JP P,PC1
         NEG
         LD B,0x80
-PC1:    LD C,A                  ; C = |q| = number of lines
+PC1:    LD C,A                  ; C = |q|
         LD (NBQ),A
         LD A,B
         LD (DIRNEG),A
-        LD A,C
+        ; number of lines  n = round(25 * |q| / max(|q1|,|q2|))
+        ;   the stronger charge always sends out 25 lines, the other one
+        ;   proportionally fewer (>= 1), so two small charges still give a
+        ;   full picture
+        LD A,(CHARGES+2)
+        OR A
+        JP P,PN1
+        NEG
+PN1:    LD D,A                  ; |q1|
+        LD A,(CHARGES+5)
+        OR A
+        JP P,PN2
+        NEG
+PN2:    CP D
+        JR NC,PN3
+        LD A,D                  ; A = max(|q1|,|q2|)
+PN3:    LD E,A                  ; E = M
+        LD H,C
+        PUSH DE
+        LD E,25
+        CALL MUL8               ; HL = 25*|q|
+        POP DE
+        LD A,E
+        SRL A                   ; M/2 for rounding
+        ADD A,L
+        LD L,A
+        JR NC,PN4
+        INC H
+PN4:    CALL DIV16              ; HL = (25*|q| + M/2) / M
+        LD A,L
         LD (NLINES),A
         DEC A
         ADD A,A
@@ -1520,6 +1678,8 @@ TL1:    CALL KEYSCAN
         LD C,A
         AND 0xFC
         JP NZ,ABORTED           ; move / charge key: stop drawing
+        BIT 1,B
+        JP NZ,ABORTED           ; help key: stop drawing
         CALL SELKEYS            ; selection keys do not interrupt the drawing
 TL1A:
         CALL REC                ; remember the path (for the arrow heads)
@@ -1573,7 +1733,7 @@ TLYK:   LD A,H
         LD (STEPS),HL
         LD A,H
         OR L
-        JR NZ,TL1
+        JP NZ,TL1
         LD A,2
         LD (ENDKIND),A          ; 2 = ran out of steps
         RET
@@ -1971,12 +2131,42 @@ SPRPOS: DB 0x38,0x54,0x92,0xFE,0x92,0x54,0x38
 SPRNEG: DB 0x38,0x44,0x82,0xFE,0x82,0x44,0x38
 SPRZERO: DB 0x38,0x44,0x82,0x82,0x82,0x44,0x38
 SPRFULL: DB 0xFE,0xFE,0xFE,0xFE,0xFE,0xFE,0xFE
+SPRDISC: DB 0x38,0x7C,0xFE,0xFE,0xFE,0x7C,0x38     ; filled circle (mask)
 
 TEMPLATE:
         DB " Q1="
-        DS 12,32
+        DS 4,32
+        DB "H:HELP"
+        DS 2,32
         DB " Q2="
-        DS 12,32
+        DS 6,32
+        DB "@csg26"
+HELPSCR:                        ; the help page, 24 rows of 32 characters
+        DB " E-FIELD OF TWO-CHARGES @csg 26 "
+        DB "================================"
+        DB "Two point charges Q1 and Q2 with"
+        DB "values -25..+25 create a field E"
+        DB "                                "
+        DB "A field line follows E at each  "
+        DB "point. It starts on a + charge  "
+        DB "and ends on a - charge. Arrows  "
+        DB "show the direction of E; close  "
+        DB "lines mean a stronger field.    "
+        DB "The stronger charge sends out 25"
+        DB "lines, the weaker one fewer, in "
+        DB "proportion to its value.        "
+        DB "Lines leaving the screen are    "
+        DB "continued from the other charge."
+        DB "                                "
+        DB "1 2  select charge   0  none    "
+        DB "Q A up/down  O P left/right     "
+        DB "W S  charge +1/-1    H  help    "
+        DB "Lines are drawn after the keys  "
+        DB "are released; a key stops them. "
+        DB "                                "
+        DB "Written by Claude (Anthropic).  "
+        DB "   Press any key to continue    "
+
 HELPTXT:
         DB "1/2:SEL 0:NONE QAOP:MOVE W/S:CHG"
         DS 32-($-HELPTXT),32
@@ -2246,6 +2436,8 @@ AXHI:   DB 0
 AXMID:  DB 0
 SKIPN:  DB 0
 ATONLY: DB 0
+MASKON: DB 0
+HROW:   DB 0
 NLINES: DB 0
 CX:     DB 0
 CY:     DB 0
@@ -2265,5 +2457,40 @@ BLK1:   DS 8
 TXTBUF: DS 32
 PATH:   DS 4*(MAXSTEPS+2)       ; traced path of the current line
 SQTAB:  DS 258
+END:
+        
+        SAVESNA "efield.sna", START
+        SAVEBIN "efield.bin",START,END - START
 
-        END START
+; ---- tape file for a real Spectrum: BASIC loader + code block --------------------------
+; 10 BORDER 0: PAPER 0: INK 7: CLEAR 32767: CLS
+; 20 PRINT "ZX BIG INTEGER CALCULATOR": LOAD "" CODE
+; 30 RANDOMIZE USR 32768
+; CLEAR 32767 keeps BASIC away from $8000-$FFFF (variables, code, programs).
+; The loader is assembled at $6000 only to be written into the tape file.
+        ORG     #6000
+BasicStart:
+        DB      0,10                                    ; line 10 (number is stored high byte first)
+        DW      Bas10End-Bas10
+Bas10:
+        DB      #E7,"0",#0E,0,0,0,0,0,":"               ; BORDER 7:
+        DB      #DA,"0",#0E,0,0,0,0,0,":"               ; PAPER 7:
+        DB      #D9,"7",#0E,0,0,7,0,0,":"               ; INK 0:
+        DB      #FD,"32767",#0E,0,0,#FF,#7F,0,":"       ; CLEAR 32767:
+        DB      #FB,13                                  ; CLS
+Bas10End:
+        DB      0,20
+        DW      Bas20End-Bas20
+Bas20:
+        DB      #F5,'"',"ZX BIG INTEGER CALCULATOR",'"',":"   ; PRINT "...":
+        DB      #EF,'"','"',#AF,13                      ; LOAD "" CODE
+Bas20End:
+        DB      0,30
+        DW      Bas30End-Bas30
+Bas30:
+        DB      #F9,#C0,"32768",#0E,0,0,0,#80,0,13      ; RANDOMIZE USR 32768
+Bas30End:
+BasicEnd:
+        EMPTYTAP "efield.tap"
+        SAVETAP  "efield.tap",BASIC,"EFIELD2C",BasicStart,BasicEnd-BasicStart,10
+        SAVETAP  "efield.tap",CODE,"EFIELD2C",START,END-START,START

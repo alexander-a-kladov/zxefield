@@ -2,7 +2,7 @@
 
 ;  ELECTRIC FIELD LINES OF TWO POINT CHARGES  -  ZX Spectrum 48K, Z80 asm
 
-;  Assembler: pasmo   (pasmo --tapbas efield.asm efield.tap)
+;  Assembler: sjasmplus efield.asm
 
 ;
 
